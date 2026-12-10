@@ -1,0 +1,123 @@
+name: OpenClaw Runtime POC
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openclaw-runtime-poc
+  cancel-in-progress: true
+
+jobs:
+  runtime-poc:
+    if: github.repository == 'dgdena1234/Agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check runner capacity before checkout and install
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner: \${RUNNER_OS} / \${ImageOS:-unknown}"
+          free -h
+          df -h /
+          available_kib="$(df --output=avail -k / | tail -n 1 | tr -d ' ')"
+          available_mem_kib="$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)"
+          if [ "$available_kib" -lt 6291456 ]; then
+            echo "::error::Need at least 6 GiB free disk before installing OpenClaw."
+            exit 1
+          fi
+          if [ "$available_mem_kib" -lt 4194304 ]; then
+            echo "::error::Need at least 4 GiB available RAM before installing OpenClaw."
+            exit 1
+          fi
+
+      - name: Checkout public POC harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Build official OpenClaw package image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull --no-cache \
+            --label org.opencontainers.image.title=openclaw-runtime-poc \
+            --label org.opencontainers.image.version=2026.12.7 \
+            --tag openclaw-runtime-poc:2026.12.7 .
+          echo "Disk after package install:"
+          df -h /
+          docker image inspect openclaw-runtime-poc:2026.12.7 \
+            --format='Image size: {{.Size}} bytes'
+
+      - name: Run isolated runtime checks and measure resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="openclaw-runtime-poc"
+          stats_file="$RUNNER_TEMP/openclaw-poc-stats.txt"
+          : > "$stats_file"
+
+          docker create \
+            --name "$container" \
+            --network none \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --pids-limit 128 \
+            --memory 4g \
+            --cpus 2 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m,mode=1777 \
+            openclaw-runtime-poc:2026.12.7
+
+          docker inspect "$container" | node -e '
+            let input = "";
+            process.stdin.on("data", chunk => input += chunk);
+            process.stdin.on("end", () => {
+              const c = JSON.parse(input)[0];
+              const h = c.HostConfig;
+              const checks = {
+                networkNone: h.NetworkMode === "none",
+                readOnlyRoot: h.ReadonlyRootfs === true,
+                capabilitiesDropped: (h.CapDrop || []).includes("ALL"),
+                noNewPrivileges: (h.SecurityOpt || []).includes("no-new-privileges:true"),
+                boundedPids: h.PidsLimit === 128,
+                boundedMemory: h.Memory === 4294967296,
+                boundedCpu: h.NanoCpus === 2000000000,
+                noPorts: !h.PortBindings || Object.keys(h.PortBindings).length === 0,
+                noHostMounts: (c.Mounts || []).length === 0,
+                nonRootUser: c.Config.User === "node",
+                notPrivileged: h.Privileged === false
+              };
+              console.log(JSON.stringify({containerSecurity: checks}));
+              if (Object.values(checks).some(value => value !== true)) process.exit(1);
+            });
+          '
+
+          docker start "$container" >/dev/null
+          (
+            while [ "$(docker inspect --format='{{.State.Running}}' "$container" 2>/dev/null || true)" = "true" ]; do
+              docker stats --no-stream \
+                --format 'CPU={{.CPUPerc}} MEMORY={{.MemUsage}}' "$container" \
+                >> "$stats_file" 2>/dev/null || true
+              sleep 1
+            done
+          ) &
+          monitor_pid=$!
+
+          status="$(docker wait "$container")"
+          wait "$monitor_pid" || true
+          echo "OpenClaw POC output:"
+          docker logs "$container"
+          echo "Runtime resource samples:"
+          cat "$stats_file"
+          echo "Disk after runtime:"
+          df -h /
+          {
+            echo "### Runtime resource samples"
+            cat "$stats_file"
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker rm "$container" >/dev/null
+          exit "$status"
