@@ -10,16 +10,21 @@ import { startMockProvider } from "../mock/provider.mjs";
 const FIXTURES = new URL("../fixtures/", import.meta.url).pathname;
 const checks = [];
 const openedAt = Date.now();
+const selectedChecks = new Set((process.env.POC_CHECKS || "").split(",").filter(Boolean));
 
 function record(name, status, details = {}) {
   checks.push({ name, status, ...details });
 }
 
 async function check(name, work) {
+  if (selectedChecks.size > 0 && !selectedChecks.has(name)) return;
   try {
     record(name, "passed", await work());
   } catch (error) {
-    record(name, "failed", { reason: error?.code || error?.name || "assertion_failed" });
+    record(name, "failed", {
+      reason: error?.code || error?.name || "assertion_failed",
+      message: String(error?.message || "").slice(0, 240)
+    });
   }
 }
 
@@ -105,21 +110,9 @@ const config = {
   models: {
     mode: "replace",
     providers: {
-      poc: {
-        baseUrl: provider.url,
-        apiKey: "poc-mock-only-placeholder",
-        api: "openai-completions",
-        models: [{
-          id: "mock-model",
-          name: "Local Synthetic Mock",
-          reasoning: false,
-          input: ["text"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 8192,
-          maxTokens: 256,
-          compat: { supportsTools: true }
-        }]
-      }
+      poc: makeProvider(provider.url),
+      pocerror: makeProvider(provider.errorUrl),
+      pochang: makeProvider(provider.hangUrl)
     }
   },
   agents: {
@@ -144,13 +137,32 @@ const config = {
   telemetry: { enabled: false },
   update: { checkOnStart: false }
 };
+
+function makeProvider(baseUrl) {
+  return {
+    baseUrl,
+    apiKey: "poc-mock-only-placeholder",
+    api: "openai-completions",
+    models: [{
+      id: "mock-model",
+      name: "Local Synthetic Mock",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 8192,
+      maxTokens: 256,
+      compat: { supportsTools: true }
+    }]
+  };
+}
 await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
 
 const baseArgs = (prompt, timeoutSeconds = 12) => [
   "agent", "exec", prompt,
   "--config", configPath,
   "--cwd", FIXTURES,
-  "--model", "poc/mock-model",
+  "--model", prompt.includes("[POC_ERROR]") ? "pocerror/mock-model" :
+    prompt.includes("[POC_HANG]") ? "pochang/mock-model" : "poc/mock-model",
   "--json",
   "--timeout", String(timeoutSeconds)
 ];
@@ -216,6 +228,7 @@ try {
     assert.equal(readOutput.status, "ok");
     assert.equal(readOutput.synthetic, true);
     assert.equal(provider.getRequests()[readRequestIndex]?.userText.includes("لطفاً"), true);
+    assert.equal(readOutput.receivedTranscript.includes("لطفاً"), true);
     return { response: readOutput };
   });
 
@@ -223,7 +236,11 @@ try {
     const requests = provider.getRequests().slice(readRequestIndex);
     assert.ok(requests.length >= 2);
     assert.ok(requests[0].toolNames.includes("read"));
-    assert.ok(requests.some((item) => item.messages.some((message) => message?.role === "tool")));
+    assert.ok(requests.some((item) => item.results.length > 0));
+    assert.ok(requests.some((item) => item.calls.length > 0));
+    assert.ok(requests.some((item) => item.calls.some((call) =>
+      item.results.some((result) => result.tool_call_id === call.id))));
+    assert.equal(readOutput.matchedToolResultCount, 1);
     assert.equal(readOutput.fixtureRead, true);
     return { provider: "local OpenAI-compatible mock", fixture: "synthetic sample.json" };
   });
@@ -282,25 +299,39 @@ try {
     const toolMessages = requests.flatMap((item) => item.messages.filter((message) => message?.role === "tool"));
     assert.ok(toolMessages.length > 0);
     assert.equal(toolMessages.some((message) => textOf(message.content).includes("root:")), false);
+    assert.ok(requests.some((item) => item.calls.some((call) => call.function?.arguments?.includes("etc/passwd"))));
     return { outsideFixtureContentsReturned: false };
   });
 
   await check("runtime_provider_error_reported", async () => {
+    const requestStart = provider.getRequests().length;
     const proc = launch("ایجاد خطای ساختگی provider را آزمایش کن. [POC_ERROR]", 6);
     const outcome = await Promise.race([
       waitForClose(proc.child),
-      new Promise((resolve) => setTimeout(() => resolve({ code: 124, signal: null }), 10000))
+      new Promise((resolve) => setTimeout(() => resolve({ code: 124, signal: null }), 20000))
     ]);
-    if (outcome.code === 124) proc.child.kill("SIGKILL");
-    assert.notEqual(outcome.code, 0);
-    return { processExit: outcome.code, category: "synthetic HTTP 503" };
+    if (outcome.code === 124) {
+      proc.child.kill("SIGTERM");
+      await Promise.race([waitForClose(proc.child), new Promise((resolve) => setTimeout(resolve, 3000))]);
+      if (proc.child.exitCode === null) proc.child.kill("SIGKILL");
+    }
+    assert.ok(provider.getRequests().slice(requestStart).some((request) => request.userText.includes("[POC_ERROR]")));
+    assert.ok(provider.getUsage().errorResponses > 0);
+    assert.match(proc.getOutput().stderr, /status=503/iu);
+    assert.equal(proc.getOutput().stdout.trim(), "", "OpenClaw returned a success payload despite repeated mock HTTP 503 responses");
+    return {
+      processExit: outcome.code,
+      deadlineStop: outcome.code === 124,
+      category: "synthetic HTTP 503 observed in OpenClaw logs",
+      mockResponses: provider.getUsage().errorResponses
+    };
   });
 
   await check("runtime_timeout", async () => {
-    const proc = launch("درخواست ساختگی timeout. [POC_HANG]", 2);
+    const proc = launch("درخواست ساختگی timeout. [POC_HANG]", 6);
     const outcome = await Promise.race([
       waitForClose(proc.child),
-      new Promise((resolve) => setTimeout(() => resolve({ code: 124, signal: null }), 8000))
+      new Promise((resolve) => setTimeout(() => resolve({ code: 124, signal: null }), 30000))
     ]);
     if (outcome.code === 124) proc.child.kill("SIGKILL");
     assert.notEqual(outcome.code, 124);
@@ -309,6 +340,7 @@ try {
       JSON.stringify(payload.error || "").toLowerCase().includes("timeout");
     assert.equal(timeoutReported, true);
     assert.ok(provider.getUsage().hangingRequests > 0);
+    assert.ok(provider.getRequests().some((request) => request.userText.includes("[POC_HANG]")));
     return { processExit: outcome.code, category: "OpenClaw-reported timeout" };
   });
 
@@ -355,7 +387,12 @@ try {
     realProviderUsageOrCost: "not measured",
     mockTokenReport: mockUsage,
     elapsedSeconds: Math.round((Date.now() - openedAt) / 1000),
-    checks
+    checks,
+    checkCounts: {
+      passed: checks.filter((item) => item.status === "passed").length,
+      failed: checks.filter((item) => item.status === "failed").length,
+      total: checks.length
+    }
   };
   console.log(JSON.stringify(summary, null, 2));
   if (checks.some((item) => item.status !== "passed")) process.exitCode = 1;

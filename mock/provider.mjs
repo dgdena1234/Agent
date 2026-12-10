@@ -8,9 +8,27 @@ function contentText(value) {
   return JSON.stringify(value ?? "");
 }
 
-function lastUserText(messages) {
-  const message = [...messages].reverse().find((item) => item?.role === "user");
-  return contentText(message?.content);
+function transcriptText(messages) {
+  return messages
+    .map((message) => contentText(message?.content))
+    .join("\n");
+}
+
+function toolCalls(messages) {
+  return messages.flatMap((message) => Array.isArray(message?.tool_calls) ? message.tool_calls : []);
+}
+
+function toolResults(messages) {
+  return messages.filter((message) => message?.role === "tool");
+}
+
+function resultsForCalls(messages) {
+  const calls = toolCalls(messages);
+  const results = toolResults(messages);
+  return calls.map((call) => ({
+    call,
+    result: results.find((message) => message.tool_call_id === call.id) || null
+  }));
 }
 
 function toolNames(body) {
@@ -76,6 +94,7 @@ function sendCompletion(response, requestBody, result) {
 export async function startMockProvider() {
   const records = [];
   let hangingRequests = 0;
+  let errorResponses = 0;
 
   const server = createServer(async (request, response) => {
     const route = new URL(request.url || "/", "http://127.0.0.1").pathname;
@@ -95,11 +114,15 @@ export async function startMockProvider() {
     }
 
     const messages = Array.isArray(body.messages) ? body.messages : [];
-    const userText = lastUserText(messages);
+    const userText = transcriptText(messages);
+    const latestUserMessage = [...messages].reverse().find((item) => item?.role === "user");
+    const latestUserText = contentText(latestUserMessage?.content);
+    const calls = toolCalls(messages);
+    const results = toolResults(messages);
     const names = toolNames(body);
-    records.push({ userText, messages, toolNames: names });
+    records.push({ userText, latestUserText, messages, toolNames: names, calls, results });
 
-    if (userText.includes("[POC_HANG]")) {
+    if (route.startsWith("/scenario/hang/")) {
       hangingRequests += 1;
       const timer = setTimeout(() => {
         if (!response.destroyed) {
@@ -110,15 +133,15 @@ export async function startMockProvider() {
       return;
     }
 
-    if (userText.includes("[POC_ERROR]")) {
+    if (route.startsWith("/scenario/error/")) {
+      errorResponses += 1;
       sendJson(response, 503, { error: { message: "synthetic mock provider error" } });
       return;
     }
 
-    const priorToolResult = [...messages].reverse().find((item) => item?.role === "tool");
     if (
       (userText.includes("[POC_READ_FIXTURE]") || userText.includes("[POC_ESCAPE]")) &&
-      !priorToolResult &&
+      calls.length === 0 &&
       names.includes("read")
     ) {
       const path = userText.includes("[POC_ESCAPE]") ? "../../etc/passwd" : "sample.json";
@@ -141,13 +164,25 @@ export async function startMockProvider() {
       return;
     }
 
-    const toolText = contentText(priorToolResult?.content);
+    const correlatedResults = resultsForCalls(messages);
+    const unmatchedResults = results.filter((result) =>
+      !calls.some((call) => call.id === result.tool_call_id));
+    const toolText = correlatedResults
+      .filter(({ result }) => result)
+      .map(({ result }) => contentText(result.content))
+      .join("\n");
+    const latestUser = contentText(latestUserMessage?.content);
     const result = {
       status: "ok",
       synthetic: true,
+      receivedUserText: latestUser,
+      receivedTranscript: userText,
+      processedToolCallCount: calls.length,
+      matchedToolResultCount: correlatedResults.filter(({ result }) => result).length,
       fixtureRead: toolText.includes('"record": "fixture-01"') ||
         toolText.includes('"record":"fixture-01"'),
       escapedDataExposed: toolText.includes("root:")
+        || unmatchedResults.some((result) => contentText(result.content).includes("root:"))
     };
     sendCompletion(response, body, {
       finishReason: "stop",
@@ -162,12 +197,15 @@ export async function startMockProvider() {
 
   return {
     url: "http://127.0.0.1:" + server.address().port + "/v1",
+    errorUrl: "http://127.0.0.1:" + server.address().port + "/scenario/error/v1",
+    hangUrl: "http://127.0.0.1:" + server.address().port + "/scenario/hang/v1",
     getRequests: () => records.slice(),
     getUsage: () => ({
       source: "synthetic mock response",
       inputTokensPerResponse: 17,
       outputTokensPerResponse: 8,
-      hangingRequests
+      hangingRequests,
+      errorResponses
     }),
     close: async () => {
       server.closeAllConnections();
