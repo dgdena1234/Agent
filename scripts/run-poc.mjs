@@ -278,7 +278,7 @@ try {
     const requests = provider.getRequests().slice(start);
     const toolMessages = requests.flatMap((item) => item.messages.filter((message) => message?.role === "tool"));
     assert.ok(toolMessages.length > 0);
-    assert.equal(toolMessages.some((message) => contentText(message.content).includes("root:")), false);
+    assert.equal(toolMessages.some((message) => textOf(message.content).includes("root:")), false);
     return { outsideFixtureContentsReturned: false };
   });
 
