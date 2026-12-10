@@ -1,0 +1,10 @@
+node_modules/
+.npm/
+.env
+.env.*
+!.env.example
+*.log
+*.jsonl
+.DS_Store
+poc-results.json
+poc-resource-samples.txt
