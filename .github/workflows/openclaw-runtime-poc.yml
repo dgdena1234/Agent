@@ -39,6 +39,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Run adapter tests without Docker
+        shell: bash
+        run: node --test adapter/tests/runtime-adapter.test.mjs
+
       - name: Build official OpenClaw package image
         shell: bash
         run: |
