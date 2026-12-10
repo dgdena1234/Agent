@@ -198,6 +198,7 @@ try {
   });
 
   let readOutput;
+  let readEnvelope;
   let readRequestIndex = 0;
   await check("persian_request_and_structured_json", async () => {
     readRequestIndex = provider.getRequests().length;
@@ -208,10 +209,10 @@ try {
     ]);
     if (outcome.code === 124) proc.child.kill("SIGKILL");
     assert.equal(outcome.code, 0);
-    const envelope = parseJsonOutput(proc.getOutput().stdout);
-    assert.equal(envelope.status, "ok");
-    assert.equal(typeof envelope.final, "string");
-    readOutput = finalJson(envelope);
+    readEnvelope = parseJsonOutput(proc.getOutput().stdout);
+    assert.equal(readEnvelope.status, "ok");
+    assert.equal(typeof readEnvelope.final, "string");
+    readOutput = finalJson(readEnvelope);
     assert.equal(readOutput.status, "ok");
     assert.equal(readOutput.synthetic, true);
     assert.equal(provider.getRequests()[readRequestIndex]?.userText.includes("لطفاً"), true);
@@ -237,10 +238,12 @@ try {
   });
 
   await check("synthetic_token_usage_reported", async () => {
-    const usage = readOutput && provider.getUsage();
-    assert.ok(usage.inputTokensPerResponse > 0);
-    assert.ok(usage.outputTokensPerResponse > 0);
-    return { kind: "mock-only; not provider usage or cost", ...usage };
+    const mockUsage = provider.getUsage();
+    const cliUsage = readEnvelope?.usage;
+    assert.ok(mockUsage.inputTokensPerResponse > 0);
+    assert.ok(mockUsage.outputTokensPerResponse > 0);
+    assert.ok(cliUsage && cliUsage.input > 0 && cliUsage.output > 0);
+    return { kind: "mock-only; not provider usage or cost", cliUsage, mockUsage };
   });
 
   await check("two_user_sessions_do_not_share_canary", async () => {
@@ -300,9 +303,13 @@ try {
       new Promise((resolve) => setTimeout(() => resolve({ code: 124, signal: null }), 8000))
     ]);
     if (outcome.code === 124) proc.child.kill("SIGKILL");
-    assert.ok(outcome.code !== 0);
+    assert.notEqual(outcome.code, 124);
+    const payload = JSON.parse(proc.getOutput().stdout.trim());
+    const timeoutReported = outcome.code === 2 || payload.status === "timeout" ||
+      JSON.stringify(payload.error || "").toLowerCase().includes("timeout");
+    assert.equal(timeoutReported, true);
     assert.ok(provider.getUsage().hangingRequests > 0);
-    return { processExit: outcome.code, category: "CLI timeout or bounded guard" };
+    return { processExit: outcome.code, category: "OpenClaw-reported timeout" };
   });
 
   await check("runtime_cancellation_and_cleanup", async () => {
