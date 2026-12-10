@@ -87,7 +87,7 @@ jobs:
                 boundedMemory: h.Memory === 4294967296,
                 boundedCpu: h.NanoCpus === 2000000000,
                 noPorts: !h.PortBindings || Object.keys(h.PortBindings).length === 0,
-                noHostMounts: (c.Mounts || []).length === 0,
+                noHostMounts: (c.Mounts || []).every(m => m.Type === "tmpfs" && m.Destination === "/tmp"),
                 nonRootUser: c.Config.User === "node",
                 notPrivileged: h.Privileged === false
               };
